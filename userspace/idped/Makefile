@@ -5,7 +5,7 @@ CC ?= cc
 CFLAGS := -g -O2 -Wall -Wextra -std=gnu11 -ffreestanding -fno-stack-protector -fno-pie -I.. -mno-sse -mno-avx
 LDFLAGS := -nostdlib -static -no-pie -T linker.ld
 
-SRC := idped.c ../libidp/stdio.c ../libidp/fs.c
+SRC := idped.c ../libidp/stdio.c ../libidp/fs.c ../libidp/string.c ../libidp/type.c
 OBJ := $(SRC:.c=.o)
 
 .PHONY: all clean

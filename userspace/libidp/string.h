@@ -14,4 +14,10 @@ int starts_with(const char* s, const char* prefix);
 
 int parse_u64(const char* s, uint64_t* out_value);
 
+/* GCC may emit calls to these even in freestanding code (struct copies, = {0}). */
+void* memset(void* dst, int value, size_t n);
+void* memcpy(void* dst, const void* src, size_t n);
+void* memmove(void* dst, const void* src, size_t n);
+int memcmp(const void* a, const void* b, size_t n);
+
 #endif

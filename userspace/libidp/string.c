@@ -102,3 +102,52 @@ int parse_u64(const char* s, uint64_t* out_value) {
     *out_value = value;
     return 0;
 }
+/*
+ * Implemented with rep stosb/movsb so the compiler can't turn these loops
+ * back into calls to themselves.
+ */
+void* memset(void* dst, int value, size_t n) {
+    void* d = dst;
+    __asm__ volatile ("rep stosb"
+                      : "+D"(d), "+c"(n)
+                      : "a"((uint8_t)value)
+                      : "memory");
+    return dst;
+}
+
+void* memcpy(void* dst, const void* src, size_t n) {
+    void* d = dst;
+    __asm__ volatile ("rep movsb"
+                      : "+D"(d), "+S"(src), "+c"(n)
+                      :
+                      : "memory");
+    return dst;
+}
+
+void* memmove(void* dst, const void* src, size_t n) {
+    if (dst == src || n == 0) return dst;
+
+    if ((uintptr_t)dst < (uintptr_t)src || (uintptr_t)dst >= (uintptr_t)src + n) {
+        return memcpy(dst, src, n);
+    }
+
+    /* Overlapping with dst after src: copy backwards. */
+    void* d = (uint8_t*)dst + n - 1;
+    const void* s = (const uint8_t*)src + n - 1;
+    __asm__ volatile ("std\n\t"
+                      "rep movsb\n\t"
+                      "cld"
+                      : "+D"(d), "+S"(s), "+c"(n)
+                      :
+                      : "memory");
+    return dst;
+}
+
+int memcmp(const void* a, const void* b, size_t n) {
+    const volatile uint8_t* pa = (const volatile uint8_t*)a;
+    const volatile uint8_t* pb = (const volatile uint8_t*)b;
+    for (size_t i = 0; i < n; i++) {
+        if (pa[i] != pb[i]) return (int)pa[i] - (int)pb[i];
+    }
+    return 0;
+}
