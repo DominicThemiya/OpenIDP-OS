@@ -1,0 +1,17 @@
+# Kernel build output
+/bin/
+/obj/
+
+# Bootable image (./makeiso)
+/limine/
+/iso_root/
+/image.iso
+
+# Disk image used by ./run
+/nvme.img
+
+# Userspace build output
+/userspace/build/
+*.o
+*.d
+*.elf
