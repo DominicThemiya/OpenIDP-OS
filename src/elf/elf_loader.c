@@ -92,6 +92,41 @@ static uint64_t elf_pflags_to_pt_flags(uint32_t p_flags) {
     return flags;
 }
 
+/*
+ * Maps one page of a segment, or merges permissions if an earlier segment
+ * already mapped it (segments may share a boundary page). Returns the
+ * kernel (HHDM) address of the page's frame, or NULL on failure.
+ */
+static uint8_t* elf_map_segment_page(process_t* process, virt_addr_t page, uint64_t pt_flags) {
+    phys_addr_t* pml4 = (phys_addr_t*)process->pml4;
+    uint64_t* pte = vmm_get_pte(pml4, page);
+
+    if (pte != NULL && (*pte & PT_FLAG_PRESENT)) {
+        uint64_t entry = *pte;
+        entry |= (pt_flags & PT_FLAG_WRITE);
+        if ((pt_flags & PT_FLAG_NX) == 0) {
+            entry &= ~PT_FLAG_NX;
+        }
+        *pte = entry;
+        return (uint8_t*)phys_to_virt(entry & PTE_ADDR_MASK);
+    }
+
+    phys_addr_t phys = pmm_alloc(1);
+    if (phys == 0) {
+        return NULL;
+    }
+
+    uint8_t* frame = (uint8_t*)phys_to_virt(phys);
+    memset(frame, 0, PAGE_SIZE);
+
+    if (vmm_map_page(pml4, page, phys, pt_flags) != 0) {
+        pmm_free(phys, 1);
+        return NULL;
+    }
+
+    return frame;
+}
+
 int elf64_load_process_image(process_t* process, const void* image, size_t image_size, uint64_t* out_entry_point) {
     if (process == NULL || process->pml4 == NULL || image == NULL || out_entry_point == NULL) {
         return -1;
@@ -102,38 +137,31 @@ int elf64_load_process_image(process_t* process, const void* image, size_t image
         return -1;
     }
 
-    uint64_t rflags;
-    asm volatile("pushfq; pop %0; cli" : "=r"(rflags));
+    if (hdr->e_entry < USER_IMAGE_MIN || hdr->e_entry >= USER_IMAGE_LIMIT) {
+        return -1;
+    }
 
     const uint8_t* image_bytes = (const uint8_t*)image;
     const elf64_program_header_t* program_headers = (const elf64_program_header_t*)(image_bytes + hdr->e_phoff);
 
-    phys_addr_t current_cr3 = read_cr3();
-    phys_addr_t target_cr3 = (vmm_get_phys(process->pml4) & CR3_ADDR_MASK) | (current_cr3 & ~CR3_ADDR_MASK);
-
-    write_cr3(target_cr3);
-
-    virt_addr_t last_mapped_page = 0;
     for (uint16_t i = 0; i < hdr->e_phnum; i++) {
         const elf64_program_header_t* phdr = &program_headers[i];
 
-        if (phdr->p_type != PT_LOAD) {
+        if (phdr->p_type != PT_LOAD || phdr->p_memsz == 0) {
             continue;
         }
 
-        if (phdr->p_memsz == 0) {
-            continue;
-        }
-
-        if (phdr->p_offset > image_size || phdr->p_filesz > image_size || phdr->p_offset + phdr->p_filesz > image_size) {
-            write_cr3(current_cr3);
-            asm volatile("push %0; popfq" :: "r"(rflags));
+        /* File data must lie inside the image and fit inside the segment. */
+        if (phdr->p_filesz > phdr->p_memsz ||
+            phdr->p_offset > image_size ||
+            phdr->p_filesz > image_size - phdr->p_offset) {
             return -1;
         }
 
-        if (phdr->p_vaddr + phdr->p_memsz < phdr->p_vaddr) {
-            write_cr3(current_cr3);
-            asm volatile("push %0; popfq" :: "r"(rflags));
+        /* The whole segment must be in the user image region. */
+        if (phdr->p_vaddr < USER_IMAGE_MIN ||
+            phdr->p_vaddr >= USER_IMAGE_LIMIT ||
+            phdr->p_memsz > USER_IMAGE_LIMIT - phdr->p_vaddr) {
             return -1;
         }
 
@@ -141,31 +169,26 @@ int elf64_load_process_image(process_t* process, const void* image, size_t image
         virt_addr_t seg_end = (virt_addr_t)ALIGN_UP(phdr->p_vaddr + phdr->p_memsz, PAGE_SIZE);
         uint64_t pt_flags = elf_pflags_to_pt_flags(phdr->p_flags);
 
+        uint64_t file_start = phdr->p_vaddr;
+        uint64_t file_end = phdr->p_vaddr + phdr->p_filesz;
 
         for (virt_addr_t page = seg_start; page < seg_end; page += PAGE_SIZE) {
-            if (page < last_mapped_page && last_mapped_page != 0) {
-                continue; 
-            }
-
-            phys_addr_t phys = pmm_alloc(1);
-            if (phys == 0) {
-                write_cr3(current_cr3);
-                asm volatile("push %0; popfq" :: "r"(rflags));
+            uint8_t* frame = elf_map_segment_page(process, page, pt_flags);
+            if (frame == NULL) {
                 return -1;
             }
 
-            vmm_map_page((phys_addr_t*)process->pml4, page, phys, pt_flags|PT_FLAG_WRITE);
-            
-            memset((void*)page, 0, PAGE_SIZE);
-            last_mapped_page = page + PAGE_SIZE;
+            /* Copy the part of the file data that falls in this page. */
+            uint64_t copy_start = (page > file_start) ? page : file_start;
+            uint64_t copy_end = (page + PAGE_SIZE < file_end) ? page + PAGE_SIZE : file_end;
+            if (copy_start < copy_end) {
+                memcpy(frame + (copy_start - page),
+                       image_bytes + phdr->p_offset + (copy_start - file_start),
+                       copy_end - copy_start);
+            }
         }
-
-        memcpy((void*)(uintptr_t)phdr->p_vaddr, image_bytes + phdr->p_offset, phdr->p_filesz);
     }
 
-    write_cr3(current_cr3);
-
     *out_entry_point = hdr->e_entry;
-    asm volatile("push %0; popfq" :: "r"(rflags));
     return 0;
 }

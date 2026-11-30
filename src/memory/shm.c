@@ -11,6 +11,9 @@
 #define SHM_FLAG_OWNS_PAGES (1ULL << 1)
 #define SHM_MAX_SIZE_BYTES (64ULL * 1024 * 1024)
 #define SHM_USER_LIMIT     0x00007FFF00000000ULL
+#define SHM_MAX_SEGMENTS_PER_PROCESS 32
+/* Segments that own their pages may use at most this share of RAM in total. */
+#define SHM_MAX_RAM_PERCENT 50
 
 #define ERR_SUCCESS 0
 #define ERR_FAIL   -1
@@ -28,6 +31,7 @@ typedef struct shm_segment_t {
 static shm_segment_t* shm_segments = NULL;
 static uint64_t next_shm_handle = 1;
 static spinlock_t shm_lock = SPINLOCK_INIT;
+static size_t shm_owned_pages_total = 0;
 
 static shm_segment_t* find_segment_unsafe(uint64_t handle) {
     shm_segment_t* segment = shm_segments;
@@ -52,6 +56,7 @@ static void release_segment_pages(shm_segment_t* segment) {
                     pmm_free(segment->pages[i], 1);
                 }
             }
+            shm_owned_pages_total -= segment->page_count;
         }
         kfree(segment->pages);
     }
@@ -94,16 +99,41 @@ static int create_segment_internal(phys_addr_t phys_base,
         return ERR_FAIL;
     }
 
+    size_t creator_pid = scheduler_current_pid();
+
+    if (allocate_pages) {
+        /* Reserve quota up front so concurrent creators can't overshoot it. */
+        uint64_t qflags = spinlock_lock_irqsave(&shm_lock);
+
+        size_t owned_by_creator = 0;
+        for (shm_segment_t* it = shm_segments; it != NULL; it = it->next) {
+            if (it->creator_pid == creator_pid && (it->flags & SHM_FLAG_DESTROYED) == 0) {
+                owned_by_creator++;
+            }
+        }
+
+        size_t page_limit = (size_t)((pmm_get_total_pages() * SHM_MAX_RAM_PERCENT) / 100);
+        if (owned_by_creator >= SHM_MAX_SEGMENTS_PER_PROCESS ||
+            shm_owned_pages_total + page_count > page_limit) {
+            spinlock_unlock_irqrestore(&shm_lock, qflags);
+            return ERR_FAIL;
+        }
+
+        shm_owned_pages_total += page_count;
+        spinlock_unlock_irqrestore(&shm_lock, qflags);
+    }
+
     shm_segment_t* segment = kmalloc(sizeof(shm_segment_t));
     if (segment == NULL) {
-        return ERR_FAIL;
+        goto fail_unreserve;
     }
     memset(segment, 0, sizeof(shm_segment_t));
+    segment->page_count = page_count;
 
     segment->pages = kmalloc(page_count * sizeof(phys_addr_t));
     if (segment->pages == NULL) {
         kfree(segment);
-        return ERR_FAIL;
+        goto fail_unreserve;
     }
     memset(segment->pages, 0, page_count * sizeof(phys_addr_t));
 
@@ -112,7 +142,10 @@ static int create_segment_internal(phys_addr_t phys_base,
         for (size_t i = 0; i < page_count; ++i) {
             phys_addr_t page = pmm_alloc(1);
             if (page == 0) {
+                /* release_segment_pages frees what we got and returns the reservation. */
+                uint64_t rflags = spinlock_lock_irqsave(&shm_lock);
                 release_segment_pages(segment);
+                spinlock_unlock_irqrestore(&shm_lock, rflags);
                 return ERR_FAIL;
             }
 
@@ -128,14 +161,21 @@ static int create_segment_internal(phys_addr_t phys_base,
 
     uint64_t flags = spinlock_lock_irqsave(&shm_lock);
     segment->handle = next_shm_handle++;
-    segment->page_count = page_count;
-    segment->creator_pid = scheduler_current_pid();
+    segment->creator_pid = creator_pid;
     segment->next = shm_segments;
     shm_segments = segment;
     spinlock_unlock_irqrestore(&shm_lock, flags);
 
     *out_handle = segment->handle;
     return ERR_SUCCESS;
+
+fail_unreserve:
+    if (allocate_pages) {
+        uint64_t uflags = spinlock_lock_irqsave(&shm_lock);
+        shm_owned_pages_total -= page_count;
+        spinlock_unlock_irqrestore(&shm_lock, uflags);
+    }
+    return ERR_FAIL;
 }
 
 int shm_create(size_t size_bytes, uint64_t* out_handle) {
@@ -176,10 +216,17 @@ int shm_map(process_t* process, uint64_t handle, uint64_t* out_addr) {
     }
 
     for (size_t i = 0; i < segment->page_count; ++i) {
-        vmm_map_page((phys_addr_t*)process->pml4,
-                     base + (i * PAGE_SIZE),
-                     segment->pages[i],
-                     PT_FLAG_USER | PT_FLAG_WRITE | PT_FLAG_NX);
+        if (vmm_map_page((phys_addr_t*)process->pml4,
+                         base + (i * PAGE_SIZE),
+                         segment->pages[i],
+                         PT_FLAG_USER | PT_FLAG_WRITE | PT_FLAG_NX) != 0) {
+            for (size_t j = 0; j < i; ++j) {
+                vmm_unmap_page((phys_addr_t*)process->pml4, base + (j * PAGE_SIZE));
+            }
+            kfree(mapping);
+            spinlock_unlock_irqrestore(&shm_lock, flags);
+            return ERR_FAIL;
+        }
     }
 
     memset(mapping, 0, sizeof(shm_mapping_t));
@@ -242,9 +289,11 @@ int shm_destroy(uint64_t handle) {
         return ERR_FAIL;
     }
 
+    size_t caller_pid = scheduler_current_pid();
+
     uint64_t flags = spinlock_lock_irqsave(&shm_lock);
     shm_segment_t* segment = find_segment_unsafe(handle);
-    if (segment == NULL) {
+    if (segment == NULL || segment->creator_pid != caller_pid) {
         spinlock_unlock_irqrestore(&shm_lock, flags);
         return ERR_FAIL;
     }

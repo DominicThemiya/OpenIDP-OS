@@ -270,7 +270,15 @@ int gfx_load_font(const char* path, gfx_font_t* out_font) {
     }
 
     psf2_header_t* hdr = (psf2_header_t*)buf;
-    if (hdr->magic != 0x864ab572 || hdr->headersize >= offset) {
+    /*
+     * Glyphs are looked up by byte value, so all 256 must exist, and each
+     * glyph must be large enough for width x height bits.
+     */
+    uint64_t row_bytes = ((uint64_t)hdr->width + 7) / 8;
+    if (hdr->magic != 0x864ab572 || hdr->headersize >= offset ||
+        hdr->width == 0 || hdr->height == 0 || hdr->numglyph < 256 ||
+        (uint64_t)hdr->bytesperglyph < row_bytes * hdr->height ||
+        (uint64_t)hdr->headersize + 256ULL * hdr->bytesperglyph > offset) {
         sys_shm_unmap(buf);
         sys_shm_destroy(shm);
         return -1;

@@ -26,10 +26,10 @@
 #define KERNEL_CONTEXT_SIZE (sizeof(cpu_status_t) - (2 * sizeof(uint64_t)))
 
 #define USER_STACK_TOP 0x00007FFFFFFFE000ULL
-#define USER_SHM_BASE  0x0000600000000000ULL
 #define USER_STACK_PAGES 512
 #define USER_STACK_GUARD_PAGES 1
 #define USER_PROCESS_FILE_CHUNK 1024
+#define USER_PROCESS_MAX_IMAGE_SIZE (16 * 1024 * 1024)
 
 #define VFS_O_READ 0x1
 
@@ -207,10 +207,13 @@ static int allocate_user_stack(process_t* process, uint64_t* out_stack_top) {
             return 0;
         }
 
-        vmm_map_page((phys_addr_t*)process->pml4,
-                     stack_base + (i * PAGE_SIZE),
-                     phys,
-                     PT_FLAG_USER | PT_FLAG_WRITE | PT_FLAG_NX);
+        if (vmm_map_page((phys_addr_t*)process->pml4,
+                         stack_base + (i * PAGE_SIZE),
+                         phys,
+                         PT_FLAG_USER | PT_FLAG_WRITE | PT_FLAG_NX) != 0) {
+            pmm_free(phys, 1);
+            return 0;
+        }
     }
 
     *out_stack_top = USER_STACK_TOP;
@@ -686,6 +689,12 @@ static int read_vfs_file_all(const char* path, void** out_data, size_t* out_size
             break;
         }
 
+        if (length + rd > USER_PROCESS_MAX_IMAGE_SIZE) {
+            vfs_close(file);
+            kfree(buffer);
+            return -1;
+        }
+
         if (length + rd > capacity) {
             size_t new_capacity = capacity;
             while (length + rd > new_capacity) {
@@ -716,7 +725,7 @@ static int read_vfs_file_all(const char* path, void** out_data, size_t* out_size
     return 0;
 }
 
-process_t* create_user_process_from_elf(char* name, const void* elf_image, size_t elf_image_size, int argc, char kernel_argv[16][64]) {
+static process_t* create_user_process_from_elf_ex(char* name, const void* elf_image, size_t elf_image_size, int argc, char kernel_argv[16][64], int enqueue) {
     process_t* process = create_process(name, NULL, NULL);
     if (process == NULL) return NULL;
 
@@ -725,13 +734,17 @@ process_t* create_user_process_from_elf(char* name, const void* elf_image, size_
         destroy_failed_process(process); return NULL;
     }
 
-    if (create_user_thread(process, entry_point, 1, argc, kernel_argv) == NULL) {
+    if (create_user_thread(process, entry_point, enqueue, argc, kernel_argv) == NULL) {
         destroy_failed_process(process); return NULL;
     }
     return process;
 }
 
-process_t* create_user_process_from_path(char* name, const char* path, int argc, char kernel_argv[16][64]) {
+process_t* create_user_process_from_elf(char* name, const void* elf_image, size_t elf_image_size, int argc, char kernel_argv[16][64]) {
+    return create_user_process_from_elf_ex(name, elf_image, elf_image_size, argc, kernel_argv, 1);
+}
+
+static process_t* create_user_process_from_path_ex(char* name, const char* path, int argc, char kernel_argv[16][64], int enqueue) {
     void* elf_image = NULL;
     size_t elf_size = 0;
 
@@ -744,7 +757,7 @@ process_t* create_user_process_from_path(char* name, const char* path, int argc,
 
     serial_printf("[SCHED] Read %u bytes. Parsing ELF...\n", (uint32_t)elf_size);
 
-    process_t* process = create_user_process_from_elf(name, elf_image, elf_size, argc, kernel_argv);
+    process_t* process = create_user_process_from_elf_ex(name, elf_image, elf_size, argc, kernel_argv, enqueue);
     if (process == NULL) {
         serial_printf("[SCHED] FATAL: ELF parsing failed for %s.\n", path);
     } else {
@@ -753,6 +766,10 @@ process_t* create_user_process_from_path(char* name, const char* path, int argc,
     kfree(elf_image);
 
     return process;
+}
+
+process_t* create_user_process_from_path(char* name, const char* path, int argc, char kernel_argv[16][64]) {
+    return create_user_process_from_path_ex(name, path, argc, kernel_argv, 1);
 }
 
 size_t scheduler_current_pid(void) {
@@ -774,26 +791,20 @@ static process_t* process_find_unsafe(size_t pid) {
     return NULL;
 }
 
-int scheduler_spawn_process(const char* path, const char** user_argv, size_t parent_pid, size_t* out_pid) {
-    if (path == NULL || out_pid == NULL) return -1;
+int scheduler_spawn_process(const char* path, int argc, char kernel_argv[16][64], size_t parent_pid, size_t* out_pid) {
+    if (path == NULL || kernel_argv == NULL || out_pid == NULL || argc < 0 || argc > 16) return -1;
 
-    char kernel_argv[16][64];
-    int argc = 0;
-
-    if (user_argv != NULL) {
-        for (int i = 0; i < 16; i++) {
-            if (user_argv[i] == NULL) break;
-            strncpy(kernel_argv[i], user_argv[i], 63);
-            kernel_argv[i][63] = '\0';
-            argc++;
-        }
-    } else {
+    if (argc == 0) {
         strncpy(kernel_argv[0], path, 63);
         kernel_argv[0][63] = '\0';
         argc = 1;
     }
 
-    process_t* process = create_user_process_from_path(kernel_argv[0], path, argc, kernel_argv);
+    /*
+     * Create the child without starting it: it must be linked to its parent
+     * and inherit cwd/fds before it can run (or exit and be reaped).
+     */
+    process_t* process = create_user_process_from_path_ex(kernel_argv[0], path, argc, kernel_argv, 0);
     if (process == NULL) return -1;
 
     uint64_t flags = spinlock_lock_irqsave(&process_lock);
@@ -821,9 +832,15 @@ int scheduler_spawn_process(const char* path, const char** user_argv, size_t par
         process->cwd[0] = '/';
         process->cwd[1] = '\0';
     }
+    size_t pid = process->pid;
+    thread_t* main_thread = process->threads;
     spinlock_unlock_irqrestore(&process_lock, flags);
 
-    *out_pid = process->pid;
+    if (main_thread != NULL) {
+        enqueue_thread(main_thread);
+    }
+
+    *out_pid = pid;
     return 0;
 }
 
@@ -838,16 +855,27 @@ static void kill_process_recursive_unsafe(process_t* process, int exit_code) {
         kill_process_recursive_unsafe(child, 137);
     }
 
-    process->exited = 1;
-    process->exit_code = exit_code;
+    if (!process->exited) {
+        process->exited = 1;
+        process->exit_code = exit_code;
+    }
     kill_threads_of_process(process);
 
-    for (int i = 0; i < PROCESS_MAX_FDS; i++) {
-        if (process->fd_table[i] != NULL) {
-            vfs_close(process->fd_table[i]);
-            process->fd_table[i] = NULL;
+    /*
+     * File descriptors are closed by the reaper once the process has no
+     * threads left. Closing them here could free a file that one of the
+     * process's threads is using in a syscall on another CPU.
+     */
+}
+
+/* 1 if `process` is `ancestor` or one of its descendants. */
+static int process_is_self_or_descendant_unsafe(const process_t* process, const process_t* ancestor) {
+    for (const process_t* p = process; p != NULL; p = p->parent) {
+        if (p == ancestor) {
+            return 1;
         }
     }
+    return 0;
 }
 
 int scheduler_kill_process_tree(size_t pid, int exit_code) {
@@ -863,15 +891,29 @@ int scheduler_kill_process_tree(size_t pid, int exit_code) {
     return 0;
 }
 
+int scheduler_kill_process_tree_from(size_t caller_pid, size_t target_pid, int exit_code) {
+    uint64_t flags = spinlock_lock_irqsave(&process_lock);
+    process_t* caller = process_find_unsafe(caller_pid);
+    process_t* target = process_find_unsafe(target_pid);
+
+    if (caller == NULL || target == NULL || !process_is_self_or_descendant_unsafe(target, caller)) {
+        spinlock_unlock_irqrestore(&process_lock, flags);
+        return -1;
+    }
+
+    kill_process_recursive_unsafe(target, exit_code);
+    spinlock_unlock_irqrestore(&process_lock, flags);
+    return 0;
+}
+
 int scheduler_wait_process(size_t waiter_pid, size_t target_pid, int* out_exit_code) {
-    (void)waiter_pid;
     if (out_exit_code == NULL) {
         return -1;
     }
 
     uint64_t flags = spinlock_lock_irqsave(&process_lock);
     process_t* process = process_find_unsafe(target_pid);
-    if (process == NULL) {
+    if (process == NULL || process->parent == NULL || process->parent->pid != waiter_pid) {
         spinlock_unlock_irqrestore(&process_lock, flags);
         return -1;
     }
@@ -882,6 +924,7 @@ int scheduler_wait_process(size_t waiter_pid, size_t target_pid, int* out_exit_c
     }
 
     *out_exit_code = process->exit_code;
+    process->waited = 1;
     spinlock_unlock_irqrestore(&process_lock, flags);
     return 0;
 }
@@ -912,23 +955,60 @@ static void idle_thread_func(void* arg) {
     }
 }
 
+static void release_process_resources(process_t* process) {
+    for (int i = 0; i < PROCESS_MAX_FDS; i++) {
+        if (process->fd_table[i] != NULL) {
+            vfs_close(process->fd_table[i]);
+            process->fd_table[i] = NULL;
+        }
+    }
+
+    if (process->pml4) {
+        shm_release_process_mappings(process);
+        vmm_destroy_user_address_space(process->pml4);
+        process->pml4 = NULL;
+    }
+}
+
+/*
+ * Reaping happens in two steps:
+ *  1. Once an exited process has no threads left, free its memory and close
+ *     its files.
+ *  2. Free the process record itself only when nobody can still wait for its
+ *     exit code: its parent has waited, has exited, or it has no parent.
+ */
 static int reap_exited_processes(void) {
-    process_t* dead_proc = NULL;
+    process_t* to_release = NULL;
+    process_t* to_free = NULL;
 
     uint64_t flags = spinlock_lock_irqsave(&process_lock);
-    process_t** prev = &processes_list;
-    process_t* cur = processes_list;
 
-    while (cur) {
-        if (cur->exited && cur->threads == NULL) {
+    for (process_t* cur = processes_list; cur != NULL; cur = cur->next) {
+        if (cur->exited && cur->threads == NULL && !cur->resources_released) {
+            cur->resources_released = 1;
+            to_release = cur;
+            break;
+        }
+    }
+
+    if (to_release == NULL) {
+        process_t** prev = &processes_list;
+        for (process_t* cur = processes_list; cur != NULL; prev = &cur->next, cur = cur->next) {
+            if (!cur->resources_released) {
+                continue;
+            }
+            if (cur->parent != NULL && !cur->waited && !cur->parent->exited) {
+                continue;
+            }
+
             *prev = cur->next;
-            dead_proc = cur;
-            
-            if (dead_proc->parent) {
-                process_t** child_prev = &dead_proc->parent->first_child;
-                process_t* child_cur = dead_proc->parent->first_child;
+            to_free = cur;
+
+            if (to_free->parent) {
+                process_t** child_prev = &to_free->parent->first_child;
+                process_t* child_cur = to_free->parent->first_child;
                 while (child_cur) {
-                    if (child_cur == dead_proc) {
+                    if (child_cur == to_free) {
                         *child_prev = child_cur->next_sibling;
                         break;
                     }
@@ -937,29 +1017,29 @@ static int reap_exited_processes(void) {
                 }
             }
 
-            process_t* orphan = dead_proc->first_child;
+            process_t* orphan = to_free->first_child;
             while (orphan) {
                 orphan->parent = NULL;
                 process_t* next = orphan->next_sibling;
                 orphan->next_sibling = NULL;
                 orphan = next;
             }
-            
             break;
         }
-        prev = &cur->next;
-        cur = cur->next;
     }
+
     spinlock_unlock_irqrestore(&process_lock, flags);
 
-    if (dead_proc) {
-        if (dead_proc->pml4) {
-            shm_release_process_mappings(dead_proc);
-            vmm_destroy_user_address_space(dead_proc->pml4);
-        }
-        kfree(dead_proc);
+    if (to_release) {
+        release_process_resources(to_release);
         return 1;
     }
+
+    if (to_free) {
+        kfree(to_free);
+        return 1;
+    }
+
     return 0;
 }
 

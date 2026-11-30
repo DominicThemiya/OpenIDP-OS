@@ -94,6 +94,13 @@ static int psf2_parse(const uint8_t* blob, size_t len, const uint8_t** glyphs, u
     if (hdr->magic != 0x864ab572) { sys_print("psf2 err: bad magic number\n"); return -1; }
     if (hdr->headersize >= len) { sys_print("psf2 err: header size exceeds file len\n"); return -1; }
     if (hdr->bytesperglyph == 0 || hdr->numglyph == 0) { sys_print("psf2 err: 0 glyphs\n"); return -1; }
+    /* Glyphs are indexed by byte value, so all 256 must be present. */
+    if (hdr->numglyph < 256) { sys_print("psf2 err: font has fewer than 256 glyphs\n"); return -1; }
+    if (hdr->width == 0 || hdr->height == 0 ||
+        (size_t)hdr->bytesperglyph < (((size_t)hdr->width + 7) / 8) * (size_t)hdr->height) {
+        sys_print("psf2 err: bad glyph size\n");
+        return -1;
+    }
 
     if ((size_t)hdr->headersize + ((size_t)hdr->numglyph * (size_t)hdr->bytesperglyph) > len) {
         sys_print("psf2 err: file is truncated\n");

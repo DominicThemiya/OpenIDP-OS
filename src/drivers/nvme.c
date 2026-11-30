@@ -1,3 +1,4 @@
+#include <utility/spinlock.h>
 #include <drivers/nvme.h>
 
 #include <drivers/com1.h>
@@ -103,6 +104,9 @@ typedef struct {
 } nvme_controller_t;
 
 static nvme_controller_t g_nvme = {0};
+
+/* Protects the single I/O queue and the shared bounce buffer. */
+static spinlock_t g_nvme_io_lock = SPINLOCK_INIT;
 
 static phys_addr_t* nvme_current_pml4(void) {
     phys_addr_t cr3 = read_cr3() & CR3_ADDR_MASK;
@@ -564,12 +568,15 @@ bool nvme_read_blocks(uint64_t lba, uint32_t block_count, void* buffer) {
     uint8_t* out = (uint8_t*)buffer;
     uint32_t bs = g_nvme.namespace.block_size;
 
+    uint64_t flags = spinlock_lock_irqsave(&g_nvme_io_lock);
     for (uint32_t i = 0; i < block_count; i++) {
         if (!nvme_rw_one(false, lba + i, NULL, out + ((size_t)i * bs))) {
+            spinlock_unlock_irqrestore(&g_nvme_io_lock, flags);
             return false;
         }
     }
 
+    spinlock_unlock_irqrestore(&g_nvme_io_lock, flags);
     return true;
 }
 
@@ -586,11 +593,14 @@ bool nvme_write_blocks(uint64_t lba, uint32_t block_count, const void* buffer) {
     const uint8_t* in = (const uint8_t*)buffer;
     uint32_t bs = g_nvme.namespace.block_size;
 
+    uint64_t flags = spinlock_lock_irqsave(&g_nvme_io_lock);
     for (uint32_t i = 0; i < block_count; i++) {
         if (!nvme_rw_one(true, lba + i, in + ((size_t)i * bs), NULL)) {
+            spinlock_unlock_irqrestore(&g_nvme_io_lock, flags);
             return false;
         }
     }
 
+    spinlock_unlock_irqrestore(&g_nvme_io_lock, flags);
     return true;
 }

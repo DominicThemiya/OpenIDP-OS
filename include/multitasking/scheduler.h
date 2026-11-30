@@ -17,8 +17,11 @@ thread_t* scheduler_current_thread(void);
 __attribute__((noreturn)) void thread_exit(void);
 void scheduler_create_init_processes(void);
 size_t scheduler_current_pid(void);
-int scheduler_spawn_process(const char* path, const char** user_argv, size_t parent_pid, size_t* out_pid);
+/* argv must already be copied into kernel memory. argc == 0 uses path as argv[0]. */
+int scheduler_spawn_process(const char* path, int argc, char kernel_argv[16][64], size_t parent_pid, size_t* out_pid);
 int scheduler_kill_process_tree(size_t pid, int exit_code);
+/* Like scheduler_kill_process_tree, but only if target is caller or one of its descendants. */
+int scheduler_kill_process_tree_from(size_t caller_pid, size_t target_pid, int exit_code);
 int scheduler_wait_process(size_t waiter_pid, size_t target_pid, int* out_exit_code);
 
 size_t scheduler_get_process_count(void);

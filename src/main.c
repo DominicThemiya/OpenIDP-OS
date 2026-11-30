@@ -113,6 +113,9 @@ void kmain(void) {
     hhdm_request_offset();
     pmm_init();
     vmm_init();
+    if (vmm_enable_cpu_protections()) {
+        serial_printf("[VMM] SMEP enabled\n");
+    }
     kheap_init();
     acpi_init();
     apic_init();

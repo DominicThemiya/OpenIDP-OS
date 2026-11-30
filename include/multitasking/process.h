@@ -10,6 +10,11 @@
 #define PROC_NAME_LEN 64
 #define PROCESS_MAX_FDS 64
 
+/* User address-space layout. */
+#define USER_IMAGE_MIN   0x0000000000001000ULL  /* never map the null page */
+#define USER_IMAGE_LIMIT 0x0000600000000000ULL  /* ELF segments end below this */
+#define USER_SHM_BASE    0x0000600000000000ULL  /* shared memory mapped from here */
+
 typedef enum {
     THREAD_READY,
     THREAD_RUNNING,
@@ -26,6 +31,8 @@ typedef struct process_t {
     char name[PROC_NAME_LEN];
     int exited;
     int exit_code;
+    int waited;              /* parent has collected exit_code */
+    int resources_released;  /* memory and fds freed by the reaper */
     virt_addr_t* pml4;
     struct thread_t* threads;
     struct shm_mapping_t* shm_mappings;

@@ -2,6 +2,14 @@
 #include <drivers/com1.h>
 #include <utility/kstring.h>
 #include <memory/kheap.h>
+#include <utility/spinlock.h>
+
+/*
+ * One lock serializes the file table, pipes and every filesystem call.
+ * FatFs is built with FF_FS_REENTRANT=0 and the NVMe driver has a single
+ * queue, so they must never run on two CPUs at once.
+ */
+static spinlock_t vfs_lock = SPINLOCK_INIT;
 
 typedef struct {
     bool in_use;
@@ -65,7 +73,7 @@ void vfs_init(void) {
     memset(g_files, 0, sizeof(g_files));
 }
 
-vfs_status_t vfs_mount(const char* mount_point, const vfs_filesystem_ops_t* fs_ops) {
+static vfs_status_t vfs_mount_unlocked(const char* mount_point, const vfs_filesystem_ops_t* fs_ops) {
     if (!mount_point || mount_point[0] != '/' || !fs_ops || !fs_ops->open || !fs_ops->readdir || !fs_ops->read || !fs_ops->write || !fs_ops->close) {
         return VFS_ERR_INVALID;
     }
@@ -84,7 +92,7 @@ vfs_status_t vfs_mount(const char* mount_point, const vfs_filesystem_ops_t* fs_o
     return VFS_ERR_NO_SPACE;
 }
 
-vfs_status_t vfs_open(const char* path, uint32_t flags, vfs_file_t** out_file) {
+static vfs_status_t vfs_open_unlocked(const char* path, uint32_t flags, vfs_file_t** out_file) {
     if (!path || !out_file) {
         return VFS_ERR_INVALID;
     }
@@ -117,7 +125,7 @@ vfs_status_t vfs_open(const char* path, uint32_t flags, vfs_file_t** out_file) {
     return VFS_ERR_NO_SPACE;
 }
 
-vfs_status_t vfs_create_pipe(vfs_file_t** out_read, vfs_file_t** out_write) {
+static vfs_status_t vfs_create_pipe_unlocked(vfs_file_t** out_read, vfs_file_t** out_write) {
     int r_idx = -1, w_idx = -1;
     for (int i = 0; i < VFS_MAX_OPEN_FILES; i++) {
         if (!g_files[i].in_use) {
@@ -149,7 +157,7 @@ vfs_status_t vfs_create_pipe(vfs_file_t** out_read, vfs_file_t** out_write) {
     return VFS_OK;
 }
 
-vfs_status_t vfs_readdir(vfs_file_t* file, void* out_dirent) {
+static vfs_status_t vfs_readdir_unlocked(vfs_file_t* file, void* out_dirent) {
     if (!file || !file->in_use || !out_dirent) {
         return VFS_ERR_INVALID;
     }
@@ -161,7 +169,7 @@ vfs_status_t vfs_readdir(vfs_file_t* file, void* out_dirent) {
     return file->mount->ops->readdir(file->mount->ops->fs_context, file->handle, out_dirent);
 }
 
-vfs_status_t vfs_read(vfs_file_t* file, void* buffer, size_t bytes, size_t* out_read) {
+static vfs_status_t vfs_read_unlocked(vfs_file_t* file, void* buffer, size_t bytes, size_t* out_read) {
     if (!file || !file->in_use) return VFS_ERR_INVALID;
     
     if (file->type == VFS_TYPE_PIPE) {
@@ -179,7 +187,7 @@ vfs_status_t vfs_read(vfs_file_t* file, void* buffer, size_t bytes, size_t* out_
     return file->mount->ops->read(file->mount->ops->fs_context, file->handle, buffer, bytes, out_read);
 }
 
-vfs_status_t vfs_write(vfs_file_t* file, const void* buffer, size_t bytes, size_t* out_written) {
+static vfs_status_t vfs_write_unlocked(vfs_file_t* file, const void* buffer, size_t bytes, size_t* out_written) {
     if (!file || !file->in_use) return VFS_ERR_INVALID;
     
     if (file->type == VFS_TYPE_PIPE) {
@@ -199,7 +207,7 @@ vfs_status_t vfs_write(vfs_file_t* file, const void* buffer, size_t bytes, size_
     return file->mount->ops->write(file->mount->ops->fs_context, file->handle, buffer, bytes, out_written);
 }
 
-vfs_status_t vfs_close(vfs_file_t* file) {
+static vfs_status_t vfs_close_unlocked(vfs_file_t* file) {
     if (!file || !file->in_use) return VFS_ERR_INVALID;
     
     file->ref_count--;
@@ -222,7 +230,58 @@ vfs_status_t vfs_close(vfs_file_t* file) {
 }
 
 void vfs_file_inc_ref(vfs_file_t* file) {
+    uint64_t irq = spinlock_lock_irqsave(&vfs_lock);
     if (file && file->in_use) {
         file->ref_count++;
     }
+    spinlock_unlock_irqrestore(&vfs_lock, irq);
+}
+
+vfs_status_t vfs_open(const char* path, uint32_t flags, vfs_file_t** out_file) {
+    uint64_t irq = spinlock_lock_irqsave(&vfs_lock);
+    vfs_status_t st = vfs_open_unlocked(path, flags, out_file);
+    spinlock_unlock_irqrestore(&vfs_lock, irq);
+    return st;
+}
+
+vfs_status_t vfs_create_pipe(vfs_file_t** out_read, vfs_file_t** out_write) {
+    uint64_t irq = spinlock_lock_irqsave(&vfs_lock);
+    vfs_status_t st = vfs_create_pipe_unlocked(out_read, out_write);
+    spinlock_unlock_irqrestore(&vfs_lock, irq);
+    return st;
+}
+
+vfs_status_t vfs_readdir(vfs_file_t* file, void* out_dirent) {
+    uint64_t irq = spinlock_lock_irqsave(&vfs_lock);
+    vfs_status_t st = vfs_readdir_unlocked(file, out_dirent);
+    spinlock_unlock_irqrestore(&vfs_lock, irq);
+    return st;
+}
+
+vfs_status_t vfs_read(vfs_file_t* file, void* buffer, size_t bytes, size_t* out_read) {
+    uint64_t irq = spinlock_lock_irqsave(&vfs_lock);
+    vfs_status_t st = vfs_read_unlocked(file, buffer, bytes, out_read);
+    spinlock_unlock_irqrestore(&vfs_lock, irq);
+    return st;
+}
+
+vfs_status_t vfs_write(vfs_file_t* file, const void* buffer, size_t bytes, size_t* out_written) {
+    uint64_t irq = spinlock_lock_irqsave(&vfs_lock);
+    vfs_status_t st = vfs_write_unlocked(file, buffer, bytes, out_written);
+    spinlock_unlock_irqrestore(&vfs_lock, irq);
+    return st;
+}
+
+vfs_status_t vfs_close(vfs_file_t* file) {
+    uint64_t irq = spinlock_lock_irqsave(&vfs_lock);
+    vfs_status_t st = vfs_close_unlocked(file);
+    spinlock_unlock_irqrestore(&vfs_lock, irq);
+    return st;
+}
+
+vfs_status_t vfs_mount(const char* mount_point, const vfs_filesystem_ops_t* fs_ops) {
+    uint64_t irq = spinlock_lock_irqsave(&vfs_lock);
+    vfs_status_t st = vfs_mount_unlocked(mount_point, fs_ops);
+    spinlock_unlock_irqrestore(&vfs_lock, irq);
+    return st;
 }

@@ -189,42 +189,60 @@ void pmm_init() {
     );
 }
 
-phys_addr_t pmm_alloc(size_t frame_count) {
+/* Lowest page index that might be free; scans start here instead of at 0. */
+static uint64_t search_hint = 0;
+
+/* Finds frame_count contiguous free pages in [from, to). Caller holds pmm_lock. */
+static int64_t pmm_find_run(uint64_t from, uint64_t to, size_t frame_count) {
     uint64_t start_bit = 0;
     uint64_t free_count = 0;
 
-    uint64_t flags = spinlock_lock_irqsave(&pmm_lock);
+    for (uint64_t i = from; i < to; i++) {
+        /* Skip fully used 64-page words quickly. */
+        if (free_count == 0 && (i % BITS_PER_ROW) == 0 && i + BITS_PER_ROW <= to &&
+            bitmap[i / BITS_PER_ROW] == ~0ULL) {
+            i += BITS_PER_ROW - 1;
+            continue;
+        }
 
-    for (uint64_t i = 0; i < total_pages; i++) {
         if (!bitmap_test(i)) {
             if (free_count == 0) {
                 start_bit = i;
             }
-            free_count++;
-
-            if (free_count == frame_count) {
-                for (uint64_t j = 0; j < frame_count; j++) {
-                    bitmap_set(start_bit + j);
-                }
-
-                phys_addr_t address = start_bit * PAGE_SIZE;
-                /*
-                serial_printf(
-                    "[PMM](pmm_alloc) Usage after alloc @(PHYS)0x%x + %u: (%u pages/%u pages) (%u.%u MiB/%u.%u MiB)\n",
-                    address, frame_count, used_pages, total_pages, pages_to_mib(used_pages), 
-                    ((used_pages % 256) * 4), pages_to_mib(total_pages), ((total_pages % 256) * 4)
-                );
-                */
-                spinlock_unlock_irqrestore(&pmm_lock, flags);
-                return address;
+            if (++free_count == frame_count) {
+                return (int64_t)start_bit;
             }
         } else {
             free_count = 0;
         }
     }
+    return -1;
+}
+
+phys_addr_t pmm_alloc(size_t frame_count) {
+    if (frame_count == 0) {
+        return 0x0;
+    }
+
+    uint64_t flags = spinlock_lock_irqsave(&pmm_lock);
+
+    int64_t start = pmm_find_run(search_hint, total_pages, frame_count);
+    if (start < 0 && search_hint > 0) {
+        start = pmm_find_run(0, total_pages, frame_count);
+    }
+
+    if (start < 0) {
+        spinlock_unlock_irqrestore(&pmm_lock, flags);
+        return 0x0;
+    }
+
+    for (uint64_t j = 0; j < frame_count; j++) {
+        bitmap_set((uint64_t)start + j);
+    }
+    search_hint = (uint64_t)start + frame_count;
 
     spinlock_unlock_irqrestore(&pmm_lock, flags);
-    return 0x0;
+    return (phys_addr_t)start * PAGE_SIZE;
 }
 
 void pmm_free(phys_addr_t addr, size_t frame_count) {
@@ -232,17 +250,18 @@ void pmm_free(phys_addr_t addr, size_t frame_count) {
     uint64_t start_idx = bitmap_location(addr);
 
     for (uint64_t i = 0; i < frame_count; i++) {
-        bitmap_unset(start_idx + i);
+        uint64_t idx = start_idx + i;
+        /* Ignore double frees so used_pages stays accurate. */
+        if (idx < total_pages && bitmap_test(idx)) {
+            bitmap_unset(idx);
+        }
+    }
+
+    if (start_idx < search_hint) {
+        search_hint = start_idx;
     }
 
     spinlock_unlock_irqrestore(&pmm_lock, flags);
-    /*
-    serial_printf(
-        "[PMM](pmm_free) Usage after %u page free: (%u pages/%u pages) (%u.%u MiB/%u.%u MiB)\n",
-        frame_count, used_pages, total_pages, pages_to_mib(used_pages), 
-        ((used_pages % 256) * 4), pages_to_mib(total_pages), ((total_pages % 256) * 4)
-    );
-    */
 }
 
 uint64_t pmm_get_total_pages(void) {

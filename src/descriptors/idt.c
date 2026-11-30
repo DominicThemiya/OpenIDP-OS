@@ -127,21 +127,64 @@ void idt_init_cpu(void) {
     //asm volatile ("sti");
 }
 
+static const char* exception_name(uint64_t vector) {
+    switch (vector) {
+        case 0:  return "DIVIDE_ERROR";
+        case 1:  return "DEBUG";
+        case 2:  return "NMI";
+        case 3:  return "BREAKPOINT";
+        case 4:  return "OVERFLOW";
+        case 5:  return "BOUND_RANGE";
+        case 6:  return "INVALID_OPCODE";
+        case 7:  return "DEVICE_NOT_AVAILABLE";
+        case 8:  return "DOUBLE_FAULT";
+        case 10: return "INVALID_TSS";
+        case 11: return "SEGMENT_NOT_PRESENT";
+        case 12: return "STACK_FAULT";
+        case 13: return "GP_FAULT";
+        case 14: return "PAGE_FAULT";
+        case 16: return "X87_FP";
+        case 17: return "ALIGNMENT_CHECK";
+        case 18: return "MACHINE_CHECK";
+        case 19: return "SIMD_FP";
+        default: return "CPU_EXCEPTION";
+    }
+}
+
+/*
+ * CPU exceptions (vectors 0-31). A fault raised by user code kills only the
+ * faulting process; a fault in the kernel is a kernel bug and halts.
+ */
+static cpu_status_t* handle_exception(cpu_status_t* context) {
+    const char* name = exception_name(context->vector_number);
+    int from_user = (context->iret_cs & 3) == 3;
+
+    log_fault_context(name, context);
+    if (context->vector_number == 14) {
+        log_page_fault_details(context);
+    }
+
+    if (!from_user || context->vector_number == 8 || context->vector_number == 18) {
+        panic_halt();
+    }
+
+    size_t pid = scheduler_current_pid();
+    serial_printf("[%s] killing user process pid=%u\n", name, (uint32_t)pid);
+    if (pid != 0) {
+        /* 128 + vector, in the spirit of a shell's "killed by signal" codes. */
+        scheduler_kill_process_tree(pid, 128 + (int)context->vector_number);
+    }
+    return schedule(context);
+}
+
 cpu_status_t* interrupt_dispatch(cpu_status_t* context) {
     cpu_status_t* ctx = context;
-    switch (context->vector_number) {
-        case 13: {
-            log_fault_context("GP_FAULT", context);
-            panic_halt();
-            break;
-        }
-        case 14: {
-            log_fault_context("PAGE_FAULT", context);
-            log_page_fault_details(context);
-            panic_halt();
-            break;
-        }
 
+    if (context->vector_number < 32) {
+        return handle_exception(context);
+    }
+
+    switch (context->vector_number) {
         case 0x80: {
             ctx = syscall_dispatch(context);
             break;

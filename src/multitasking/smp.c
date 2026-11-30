@@ -1,4 +1,5 @@
 #include <multitasking/smp.h>
+#include <memory/vmm.h>
 
 #include <descriptors/gdt.h>
 #include <descriptors/idt.h>
@@ -24,6 +25,7 @@ static void smp_ap_entry(struct limine_mp_info* info) {
     gdt_init_cpu(cpu_index);
     
     idt_init_cpu();
+    vmm_enable_cpu_protections();
     apic_enable_local();
     
     __atomic_add_fetch(&smp_online_cpus, 1, __ATOMIC_SEQ_CST);

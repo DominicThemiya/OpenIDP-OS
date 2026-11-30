@@ -49,59 +49,94 @@ static inline phys_addr_t pte_phys_addr(uint64_t pte) {
     return (pte & PTE_ADDR_MASK);
 }
 
-void vmm_map_page(phys_addr_t* pml4, virt_addr_t virt, phys_addr_t phys, uint64_t flags) {
-    size_t pml4_index = pml4_idx(virt);
-    size_t pdpr_index = pdpr_idx(virt);
-    size_t pd_index = pd_idx(virt);
-    size_t pt_index = pt_idx(virt);
+#define VMM_USER_HALF_END 0x0000800000000000ULL
 
-    // pml4 to pdpr
-    if (!(pml4[pml4_index] & PT_FLAG_PRESENT)) {
-        phys_addr_t new_pdpr_phys = pmm_alloc(1);
-        virt_addr_t* new_pdpr_virt = (virt_addr_t*)phys_to_virt(new_pdpr_phys);
-        memset(new_pdpr_virt, 0, PAGE_SIZE);
+/*
+ * Returns the next-level table for entry `idx`, allocating it if needed.
+ * Intermediate entries only get the USER bit for lower-half (user) addresses,
+ * so kernel-half tables shared by every process never become user-reachable.
+ */
+static virt_addr_t* vmm_next_level(virt_addr_t* table, size_t idx, int user_half) {
+    if (!(table[idx] & PT_FLAG_PRESENT)) {
+        phys_addr_t new_phys = pmm_alloc(1);
+        if (new_phys == 0) {
+            return NULL;
+        }
+        virt_addr_t* new_virt = (virt_addr_t*)phys_to_virt(new_phys);
+        memset(new_virt, 0, PAGE_SIZE);
 
-        pml4[pml4_index] = new_pdpr_phys | PT_FLAG_PRESENT | PT_FLAG_WRITE | PT_FLAG_USER;
+        uint64_t flags = PT_FLAG_PRESENT | PT_FLAG_WRITE;
+        if (user_half) {
+            flags |= PT_FLAG_USER;
+        }
+        table[idx] = new_phys | flags;
     }
-    virt_addr_t* pdpr = (virt_addr_t*)phys_to_virt(pte_phys_addr(pml4[pml4_index]));
+    return (virt_addr_t*)phys_to_virt(pte_phys_addr(table[idx]));
+}
 
-    // pdpr to pd
-    if (!(pdpr[pdpr_index] & PT_FLAG_PRESENT)) {
-        phys_addr_t new_pd_phys = pmm_alloc(1);
-        virt_addr_t* new_pd_virt = (virt_addr_t*)phys_to_virt(new_pd_phys);
-        memset(new_pd_virt, 0, PAGE_SIZE);
+int vmm_map_page(phys_addr_t* pml4, virt_addr_t virt, phys_addr_t phys, uint64_t flags) {
+    int user_half = virt < VMM_USER_HALF_END;
 
-        pdpr[pdpr_index] = new_pd_phys | PT_FLAG_PRESENT | PT_FLAG_WRITE | PT_FLAG_USER;
-    }
-    virt_addr_t* pd = (virt_addr_t*)phys_to_virt(pte_phys_addr(pdpr[pdpr_index]));
+    virt_addr_t* pdpr = vmm_next_level((virt_addr_t*)pml4, pml4_idx(virt), user_half);
+    if (pdpr == NULL) return -1;
+    virt_addr_t* pd = vmm_next_level(pdpr, pdpr_idx(virt), user_half);
+    if (pd == NULL) return -1;
+    virt_addr_t* pt = vmm_next_level(pd, pd_idx(virt), user_half);
+    if (pt == NULL) return -1;
 
-    // pd to pt
-    if (!(pd[pd_index] & PT_FLAG_PRESENT)) {
-        phys_addr_t new_pt_phys = pmm_alloc(1);
-        virt_addr_t* new_pt_virt = (virt_addr_t*)phys_to_virt(new_pt_phys);
-        memset(new_pt_virt, 0, PAGE_SIZE);
-
-        pd[pd_index] = new_pt_phys | PT_FLAG_PRESENT | PT_FLAG_WRITE | PT_FLAG_USER;
-    }
-    virt_addr_t* pt = (virt_addr_t*)phys_to_virt(pte_phys_addr(pd[pd_index]));
-
-    pt[pt_index] = phys | flags | PT_FLAG_PRESENT;
+    pt[pt_idx(virt)] = phys | flags | PT_FLAG_PRESENT;
 
     __asm__ volatile("invlpg (%0)" :: "r" (virt) : "memory");
+    return 0;
+}
+
+uint64_t* vmm_get_pte(phys_addr_t* pml4, virt_addr_t virt) {
+    uint64_t e = pml4[pml4_idx(virt)];
+    if (!(e & PT_FLAG_PRESENT)) return NULL;
+    virt_addr_t* pdpr = (virt_addr_t*)phys_to_virt(pte_phys_addr(e));
+
+    e = pdpr[pdpr_idx(virt)];
+    if (!(e & PT_FLAG_PRESENT) || (e & PT_FLAG_HUGE)) return NULL;
+    virt_addr_t* pd = (virt_addr_t*)phys_to_virt(pte_phys_addr(e));
+
+    e = pd[pd_idx(virt)];
+    if (!(e & PT_FLAG_PRESENT) || (e & PT_FLAG_HUGE)) return NULL;
+    virt_addr_t* pt = (virt_addr_t*)phys_to_virt(pte_phys_addr(e));
+
+    return (uint64_t*)&pt[pt_idx(virt)];
+}
+
+int vmm_user_page_accessible(phys_addr_t* pml4, virt_addr_t virt, int write) {
+    if (virt >= VMM_USER_HALF_END) {
+        return 0;
+    }
+
+    uint64_t need = PT_FLAG_PRESENT | PT_FLAG_USER | (write ? PT_FLAG_WRITE : 0);
+
+    uint64_t e = pml4[pml4_idx(virt)];
+    if ((e & need) != need) return 0;
+    virt_addr_t* pdpr = (virt_addr_t*)phys_to_virt(pte_phys_addr(e));
+
+    e = pdpr[pdpr_idx(virt)];
+    if ((e & need) != need || (e & PT_FLAG_HUGE)) return 0;
+    virt_addr_t* pd = (virt_addr_t*)phys_to_virt(pte_phys_addr(e));
+
+    e = pd[pd_idx(virt)];
+    if ((e & need) != need || (e & PT_FLAG_HUGE)) return 0;
+    virt_addr_t* pt = (virt_addr_t*)phys_to_virt(pte_phys_addr(e));
+
+    e = pt[pt_idx(virt)];
+    return (e & need) == need;
 }
 
 void vmm_unmap_page(phys_addr_t* pml4, virt_addr_t virt) {
-    size_t pml4_index = pml4_idx(virt);
-    size_t pdpr_index = pdpr_idx(virt);
-    size_t pd_index = pd_idx(virt);
-    size_t pt_index = pt_idx(virt);
+    uint64_t* pte = vmm_get_pte(pml4, virt);
+    if (pte == NULL) {
+        return;
+    }
 
-    virt_addr_t* pdpr = (virt_addr_t*)phys_to_virt(pte_phys_addr(pml4[pml4_index]));
-    virt_addr_t* pd   = (virt_addr_t*)phys_to_virt(pte_phys_addr(pdpr[pdpr_index]));
-    virt_addr_t* pt   = (virt_addr_t*)phys_to_virt(pte_phys_addr(pd[pd_index]));
+    *pte = 0;
 
-    pt[pt_index] = 0; 
-    
     __asm__ volatile("invlpg (%0)" :: "r" (virt) : "memory");
 }
 
@@ -183,4 +218,27 @@ void vmm_destroy_user_address_space(virt_addr_t* pml4) {
     }
 
     pmm_free(vmm_get_phys(pml4), 1);
+}
+
+#define CR4_SMEP (1ULL << 20)
+
+int vmm_enable_cpu_protections(void) {
+    uint32_t eax, ebx, ecx, edx;
+
+    asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0), "c"(0));
+    if (eax < 7) {
+        return 0;
+    }
+
+    asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7), "c"(0));
+    if ((ebx & (1U << 7)) == 0) {
+        return 0;
+    }
+
+    /* SMEP: the kernel faults if it ever executes a user page. */
+    uint64_t cr4;
+    asm volatile("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= CR4_SMEP;
+    asm volatile("mov %0, %%cr4" :: "r"(cr4) : "memory");
+    return 1;
 }
