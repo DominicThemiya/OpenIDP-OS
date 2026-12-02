@@ -413,6 +413,45 @@ static int apply_resize_if_needed(term_t* term, uint32_t width, uint32_t height)
     return 1;
 }
 
+/* Shell pid and output pipe, for Ctrl+C handling. */
+static int g_shell_pid = -1;
+static uint64_t g_shell_out_w = (uint64_t)-1;
+
+#define CTRL_C 0x03
+#define INTERRUPT_MAX_PROCS 64
+
+/*
+ * Ctrl+C: kill whatever the shell is running (its child processes and
+ * their descendants), but not the shell itself. The shell's wait then
+ * returns and it prints a fresh prompt.
+ */
+static void interrupt_foreground(void) {
+    if (g_shell_pid < 0) {
+        return;
+    }
+
+    static process_user_info_t procs[INTERRUPT_MAX_PROCS];
+    uint64_t count = 0;
+    if (sys_proc_list(procs, INTERRUPT_MAX_PROCS, &count) != ERR_SUCCESS) {
+        return;
+    }
+    if (count > INTERRUPT_MAX_PROCS) {
+        count = INTERRUPT_MAX_PROCS;
+    }
+
+    int killed = 0;
+    for (uint64_t i = 0; i < count; i++) {
+        if (procs[i].parent_pid == (uint64_t)g_shell_pid && sys_kill((int)procs[i].pid) == 0) {
+            killed = 1;
+        }
+    }
+
+    if (killed && g_shell_out_w != (uint64_t)-1) {
+        uint64_t wr;
+        sys_write(g_shell_out_w, "^C\n", 3, &wr);
+    }
+}
+
 static int start_shell_process(uint64_t* shell_in_r, uint64_t* shell_in_w, uint64_t* shell_out_r, uint64_t* shell_out_w, int* out_shell_pid) {
     if (sys_pipe(shell_in_r, shell_in_w) != ERR_SUCCESS || sys_pipe(shell_out_r, shell_out_w) != ERR_SUCCESS) {
         return -1;
@@ -435,6 +474,8 @@ static int start_shell_process(uint64_t* shell_in_r, uint64_t* shell_in_w, uint6
     if (out_shell_pid != NULL) {
         *out_shell_pid = shell_pid;
     }
+    g_shell_pid = shell_pid;
+    g_shell_out_w = *shell_out_w;
 
     return 0;
 }
@@ -460,7 +501,9 @@ static void forward_window_key_event(window_ipc_t* ipc, uint64_t shell_in_w) {
             ch = ch - 'A' + 1;
         }
 
-        if (ch != 0) {
+        if (ch == CTRL_C) {
+            interrupt_foreground();
+        } else if (ch != 0) {
             sys_write(shell_in_w, &ch, 1, &wr);
         } else {
             if (ev.code == KEY_UP) sys_write(shell_in_w, "\x1b[A", 3, &wr);
@@ -482,7 +525,14 @@ static void forward_boot_key_event(uint64_t shell_in_w) {
     }
 
     uint8_t shift = (ev.status_mask & SHIFT_MASK) != 0;
+    uint8_t ctrl  = (ev.status_mask & CTRL_MASK) != 0;
     char ch = get_ascii_char(ev.code, shift);
+
+    if (ctrl && (ch == 'c' || ch == 'C')) {
+        interrupt_foreground();
+        return;
+    }
+
     if (ch != 0) {
         uint64_t wr;
         sys_write(shell_in_w, &ch, 1, &wr);
