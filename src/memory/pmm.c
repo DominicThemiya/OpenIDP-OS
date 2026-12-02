@@ -56,18 +56,29 @@ static virt_addr_t* bitmap;
 static uint64_t total_pages;
 static uint64_t used_pages;
 
+/*
+ * used_pages only changes when a bit actually flips, so marking an
+ * already-used page (e.g. the kernel, which sits in non-usable memory)
+ * doesn't skew the count.
+ */
 void pmm_free_page(uint64_t addr) {
+    if (bitmap_location(addr) >= total_pages) return;
     uint64_t row = bitmap_addr_row(addr);
-    uint64_t col = bitmap_addr_col(addr);
-    bitmap[row] &= ~(1ULL << col);
-    used_pages--;
+    uint64_t bit = 1ULL << bitmap_addr_col(addr);
+    if (bitmap[row] & bit) {
+        bitmap[row] &= ~bit;
+        used_pages--;
+    }
 }
 
 void pmm_set_page(uint64_t addr) {
+    if (bitmap_location(addr) >= total_pages) return;
     uint64_t row = bitmap_addr_row(addr);
-    uint64_t col = bitmap_addr_col(addr);
-    bitmap[row] |= (1ULL << col);
-    used_pages++;
+    uint64_t bit = 1ULL << bitmap_addr_col(addr);
+    if (!(bitmap[row] & bit)) {
+        bitmap[row] |= bit;
+        used_pages++;
+    }
 }
 
 bool pmm_page_taken(uint64_t addr) {
@@ -78,16 +89,20 @@ bool pmm_page_taken(uint64_t addr) {
 
 void bitmap_unset(uint64_t idx) {
     uint64_t row = idx / BITS_PER_ROW;
-    uint64_t col = idx % BITS_PER_ROW;
-    bitmap[row] &= ~(1ULL << col);
-    used_pages--;
+    uint64_t bit = 1ULL << (idx % BITS_PER_ROW);
+    if (bitmap[row] & bit) {
+        bitmap[row] &= ~bit;
+        used_pages--;
+    }
 }
 
 void bitmap_set(uint64_t idx) {
     uint64_t row = idx / BITS_PER_ROW;
-    uint64_t col = idx % BITS_PER_ROW;
-    bitmap[row] |= (1ULL << col);
-    used_pages++;
+    uint64_t bit = 1ULL << (idx % BITS_PER_ROW);
+    if (!(bitmap[row] & bit)) {
+        bitmap[row] |= bit;
+        used_pages++;
+    }
 }
 
 bool bitmap_test(uint64_t idx) {
@@ -124,7 +139,8 @@ void pmm_init() {
         total_pages, pages_to_mib(total_pages), ((total_pages % 256) * 4)
     );
     
-    uint64_t bytes_needed = (total_pages + 7) / 8;
+    /* Whole 64-bit words: the bitmap is read and written a word at a time. */
+    uint64_t bytes_needed = ((total_pages + BITS_PER_ROW - 1) / BITS_PER_ROW) * sizeof(uint64_t);
     serial_printf("[PMM](pmm_init) Bytes needed for bitmap: %u\n", bytes_needed);
 
     phys_addr_t bitmap_phys = 0;
@@ -150,13 +166,20 @@ void pmm_init() {
     for (uint64_t i = 0; i < memmap->entry_count; i++) {
         struct limine_memmap_entry* entry = memmap->entries[i];
 
-        uint64_t entry_size = entry->base + entry->length;
-        for (uint64_t j = entry->base; j < entry_size; j += PAGE_SIZE) {
-            if (entry->type == LIMINE_MEMMAP_USABLE) {
-                pmm_free_page(j);
-            }
+        /* Only walk usable entries: reserved/MMIO ranges can be enormous. */
+        if (entry->type != LIMINE_MEMMAP_USABLE) {
+            continue;
+        }
+
+        uint64_t start = (entry->base + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+        uint64_t end = (entry->base + entry->length) & ~(uint64_t)(PAGE_SIZE - 1);
+        for (uint64_t j = start; j < end; j += PAGE_SIZE) {
+            pmm_free_page(j);
         }
     }
+
+    /* Physical page 0 is never handed out: pmm_alloc uses 0 to mean failure. */
+    pmm_set_page(0);
 
     uint64_t free_pages = total_pages - used_pages;
     uint64_t mib_free = pages_to_mib(free_pages);

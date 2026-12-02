@@ -398,6 +398,7 @@ cpu_status_t* schedule(cpu_status_t* context) {
 
     thread_t* current_thread = current_threads[cpu_index];
 
+    kheap_tlb_sync(cpu_index);
     flush_deferred_thread(cpu_index);
 
     if (current_thread != NULL) {
